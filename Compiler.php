@@ -12,6 +12,9 @@ final class Compiler
 {
     private const int MAX_INCLUDE_DEPTH = 20;
     private int $loopCounter = 0;
+    private int $includeCounter = 0;
+    private string $currentFilePrefix = '';
+
     public function __construct(
         private readonly FileResolver $files,
         private readonly Lexer $lexer,
@@ -19,15 +22,19 @@ final class Compiler
     ) {
     }
 
+    /**
+     * @throws RandomException
+     * @throws JsonException
+     */
     public function compile(string $templateFile, string $cacheFile, int $depth = 0): void
     {
         if ($depth === 0) {
             $this->loopCounter = 0;
+            $this->includeCounter = 0;
         }
         $this->files->assertSafePath($templateFile);
 
         $content = file_get_contents($templateFile);
-
         if ($content === false) {
             throw Template::ioError('Не удалось прочитать шаблон: ' . $templateFile);
         }
@@ -39,22 +46,33 @@ final class Compiler
 
         $dependencies = [$templateFile => $mtime];
 
-        $tokens = $this->lexer->tokenizeTemplate($content);
-        $ast = $this->lexer->parseTemplate($tokens);
+        // Уникальный префикс на файл — чтобы переменные циклов/include
+        // не сталкивались между разными файлами в одном PHP-scope.
+        $prevPrefix = $this->currentFilePrefix;
+        $prevLoop   = $this->loopCounter;
+        $prevInclude = $this->includeCounter;
+        $this->currentFilePrefix = 'f' . substr(hash('crc32b', $templateFile), 0, 6);
+        $this->loopCounter    = 0;
+        $this->includeCounter = 0;
 
-        $ast = $this->resolveExtends($ast, $templateFile, $dependencies, $depth);
+        try {
+            $tokens = $this->lexer->tokenizeTemplate($content);
+            $ast = $this->lexer->parseTemplate($tokens);
+            $ast = $this->resolveExtends($ast, $templateFile, $dependencies, $depth);
+            $phpCode = $this->compileAstToPhp($ast, $dependencies, $depth);
 
-        $phpCode = $this->compileAstToPhp($ast, $dependencies, $depth);
+            $this->files->atomicWrite($cacheFile, $phpCode);
 
-        $this->files->atomicWrite($cacheFile, $phpCode);
-
-        $metaContent = json_encode($dependencies, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT);
-
-        if ($metaContent === false) {
-            throw Template::ioError('Не удалось сериализовать зависимости шаблона.');
+            $metaContent = json_encode(
+                $dependencies,
+                JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT
+            );
+            $this->files->atomicWrite($this->files->metaFile($cacheFile), $metaContent);
+        } finally {
+            $this->currentFilePrefix = $prevPrefix;
+            $this->loopCounter       = $prevLoop;
+            $this->includeCounter    = $prevInclude;
         }
-
-        $this->files->atomicWrite($this->files->metaFile($cacheFile), $metaContent);
     }
 
     /**
@@ -119,7 +137,7 @@ final class Compiler
 
         // Строковые литералы обрабатываем до поиска операторов.
         if ($this->lexer->isStringLiteral($expr)) {
-            return var_export(substr($expr, 1, -1), true);
+            return var_export($this->unquoteString($expr), true);
         }
 
         if (in_array(strtolower($expr), ['true', 'false', 'null'], true)) {
@@ -127,18 +145,33 @@ final class Compiler
         }
 
         if (is_numeric($expr)) {
-            return $expr;
+            if (preg_match('/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/', $expr)) {
+                return $expr;
+            }
+            throw Template::syntaxError('Недопустимый числовой литерал: ' . $expr);
         }
 
         // Раскрытие скобок.
-        if (
-            str_starts_with($expr, '(')
-            && str_ends_with($expr, ')')
-            && $this->lexer->isEnclosedIn($expr, '(', ')')
-        ) {
+        if (str_starts_with($expr, '(') && str_ends_with($expr, ')')
+            && $this->lexer->isEnclosedIn($expr, '(', ')')) {
             return '(' . $this->compileExpression(substr($expr, 1, -1)) . ')';
         }
 
+        if (str_starts_with($expr, '[') && str_ends_with($expr, ']')
+            && $this->lexer->isEnclosedIn($expr, '[', ']')) {
+            return $this->compileArrayLiteral(substr($expr, 1, -1));
+        }
+
+        if (str_starts_with($expr, '{') && str_ends_with($expr, '}')
+            && $this->lexer->isEnclosedIn($expr, '{', '}')) {
+            return $this->compileObjectLiteral(substr($expr, 1, -1));
+        }
+        // Тернарный оператор.
+        if (($ternary = $this->lexer->splitTernary($expr)) !== null) {
+            return '(' . $this->compileExpression($ternary[0])
+                . ' ? ' . $this->compilePipeline($ternary[1])
+                . ' : ' . $this->compilePipeline($ternary[2]) . ')';
+        }
         // Диапазоны (1..10).
         if (str_contains($expr, '..') && ($range = $this->lexer->splitByRange($expr)) !== null) {
             return '\\CodeX\\View\\Runtime::range('
@@ -148,85 +181,17 @@ final class Compiler
                 . ')';
         }
 
-        // Тернарный оператор.
-        if (($ternary = $this->lexer->splitTernary($expr)) !== null) {
-            return '(' . $this->compileExpression($ternary[0])
-                . ' ? ' . $this->compilePipeline($ternary[1])
-                . ' : ' . $this->compilePipeline($ternary[2]) . ')';
-        }
-
         // Логические операторы and / or / xor.
-        $logicalOps = ['or', 'xor', 'and'];
-        $logicalMatch = null;
+        foreach (['or', 'xor', 'and'] as $logicalOp) {
+            $logicalMatch = $this->findLogicalOperator($expr, [$logicalOp]);
 
-        $depth = 0;
-        $inString = false;
-        $stringChar = '';
-        $len = strlen($expr);
-
-        for ($i = $len - 1; $i >= 0; $i--) {
-            $ch = $expr[$i];
-
-            if ($inString) {
-                if ($ch === $stringChar && $this->lexer->countPrecedingBackslashes($expr, $i) % 2 === 0) {
-                    $inString = false;
-                }
-
-                continue;
-            }
-
-            if ($ch === chr(39) || $ch === chr(34)) {
-                $inString = true;
-                $stringChar = $ch;
-
-                continue;
-            }
-
-            if ($ch === ')' || $ch === ']' || $ch === '}') {
-                $depth++;
-
-                continue;
-            }
-
-            if ($ch === '(' || $ch === '[' || $ch === '{') {
-                $depth--;
-
-                continue;
-            }
-
-            if ($depth === 0) {
-                foreach ($logicalOps as $op) {
-                    $opLen = strlen($op);
-
-                    if (
-                        $i >= $opLen - 1
-                        && strncasecmp(substr($expr, $i - $opLen + 1, $opLen), $op, $opLen) === 0
-                    ) {
-                        $before = $i - $opLen;
-                        $after = $i + 1;
-
-                        if (
-                            ($before < 0 || $expr[$before] === ' ' || $expr[$before] === chr(9))
-                            && ($after >= $len || $expr[$after] === ' ' || $expr[$after] === chr(9))
-                        ) {
-                            $logicalMatch = [
-                                substr($expr, 0, $before + 1),
-                                $op,
-                                substr($expr, $after),
-                            ];
-
-                            break 2;
-                        }
-                    }
-                }
+            if ($logicalMatch !== null) {
+                return '(' . $this->compileExpression(trim($logicalMatch[0]))
+                    . ' ' . strtolower($logicalMatch[1]) . ' '
+                    . $this->compileExpression(trim($logicalMatch[2])) . ')';
             }
         }
 
-        if ($logicalMatch !== null) {
-            return '(' . $this->compileExpression(trim($logicalMatch[0]))
-                . ' ' . strtolower($logicalMatch[1]) . ' '
-                . $this->compileExpression(trim($logicalMatch[2])) . ')';
-        }
         // Логические || и && — с правильным приоритетом.
         // || ниже по приоритету, поэтому разбиваем сначала по нему.
         if (($m = $this->lexer->splitByBooleanOperator($expr, '||')) !== null) {
@@ -280,27 +245,6 @@ final class Compiler
             return '\\CodeX\\View\\Runtime::isEmpty(' . $this->compileExpression(trim($m[1])) . ')';
         }
 
-        // is not defined / is defined.
-        if (preg_match('/^(.*?)\s+is\s+not\s+defined$/is', $expr, $m)) {
-            $inner = trim($m[1]);
-
-            if (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $inner)) {
-                return '(!isset($' . $inner . '))';
-            }
-
-            return '(' . $this->compileExpression($inner) . ' === null)';
-        }
-
-        if (preg_match('/^(.*?)\s+is\s+defined$/is', $expr, $m)) {
-            $inner = trim($m[1]);
-
-            if (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $inner)) {
-                return 'isset($' . $inner . ')';
-            }
-
-            return '(' . $this->compileExpression($inner) . ' !== null)';
-        }
-
         if (preg_match('/^!(.+)$/s', $expr, $unary)) {
             return '(!' . $this->compileExpression(trim($unary[1])) . ')';
         }
@@ -321,96 +265,6 @@ final class Compiler
 
         if (preg_match('/^-\s*(.+)$/', $expr, $m)) {
             return '(-' . $this->compileExpression($m[1]) . ')';
-        }
-
-        // Массивы [1, 2, 'key' => 'val'].
-        if (preg_match('/^\[\s*(.*)\s*]$/s', $expr, $arrMatch)) {
-            $pairs = $this->lexer->splitByComma($arrMatch[1]);
-
-            if ($pairs === [] && trim($arrMatch[1]) === '') {
-                return '[]';
-            }
-
-            $compiled = [];
-
-            foreach ($pairs as $pair) {
-                $pair = trim($pair);
-
-                if ($pair === '') {
-                    continue;
-                }
-
-                $colonPos = $this->lexer->findColonPosition($pair);
-
-                if ($colonPos === false) {
-                    $compiled[] = $this->compileExpression($pair);
-
-                    continue;
-                }
-
-                $key = trim(substr($pair, 0, $colonPos));
-                $val = trim(substr($pair, $colonPos + 1));
-
-                if ($this->lexer->isStringLiteral($key)) {
-                    $compiledKey = var_export(substr($key, 1, -1), true);
-                } elseif (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $key)) {
-                    $compiledKey = var_export($key, true);
-                } elseif (preg_match('/^-?\d+(?:\.\d+)?$/', $key)) {
-                    $compiledKey = $key;             // целочисленный/числовой ключ
-                } else {
-                    throw Template::syntaxError('Недопустимый ключ массива.');
-                }
-
-                $compiled[] = $compiledKey . ' => ' . $this->compileExpression($val);
-            }
-
-            return '[' . implode(', ', $compiled) . ']';
-        }
-
-        // Объекты/хэши {key: 'val'}.
-        if (
-            str_starts_with($expr, '{')
-            && str_ends_with($expr, '}')
-            && $this->lexer->isEnclosedIn($expr, '{', '}')
-        ) {
-            $inner = trim(substr($expr, 1, -1));
-
-            if ($inner === '') {
-                return '[]';
-            }
-
-            $compiled = [];
-
-            foreach ($this->lexer->splitByComma($inner) as $pair) {
-                $pair = trim($pair);
-
-                if ($pair === '') {
-                    continue;
-                }
-
-                $colonPos = $this->lexer->findColonPosition($pair);
-
-                if ($colonPos === false) {
-                    throw Template::syntaxError('Некорректный синтаксис объекта.');
-                }
-
-                $key = trim(substr($pair, 0, $colonPos));
-                $val = trim(substr($pair, $colonPos + 1));
-
-                if ($this->lexer->isStringLiteral($key)) {
-                    $compiledKey = var_export(substr($key, 1, -1), true);
-                } elseif (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $key)) {
-                    $compiledKey = var_export($key, true);
-                } elseif (preg_match('/^-?\d+(?:\.\d+)?$/', $key)) {
-                    $compiledKey = $key;             // числовой ключ, как в массивах
-                } else {
-                    throw Template::syntaxError('Недопустимый ключ.');
-                }
-
-                $compiled[] = $compiledKey . ' => ' . $this->compileExpression($val);
-            }
-
-            return '[' . implode(', ', $compiled) . ']';
         }
 
         // Вызов функций.
@@ -481,26 +335,40 @@ final class Compiler
 
         // Простая переменная.
         if (preg_match('/^([a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*)$/', $expr, $var)) {
+            self::assertSafeVariableName($var[1]);
             return '($' . $var[1] . ' ?? null)';
         }
 
-        // Обращение к свойствам через точку.
-        if (
-            preg_match(
+        // Dot-обращение.
+        if (preg_match(
                 '/^([a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*(?:\.[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*)+)$/',
-                $expr,
-                $dot
-            ) === 1
-        ) {
+                $expr, $dot
+            ) === 1) {
             $parts = explode('.', $dot[1]);
             $varName = array_shift($parts);
+            self::assertSafeVariableName($varName);
 
-            $path = array_map(
-                static fn (string $item): string => var_export($item, true),
-                $parts
-            );
+            $path = array_map(static fn(string $i): string => var_export($i, true), $parts);
 
             return '\\CodeX\\View\\Runtime::resolve($' . $varName . ' ?? null, [' . implode(',', $path) . '])';
+        }
+        // is defined / is not defined
+        if (preg_match('/^(.*?)\s+is\s+not\s+defined$/is', $expr, $m)) {
+            $inner = trim($m[1]);
+            if (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $inner)) {
+                self::assertSafeVariableName($inner);
+                return '(array_key_exists(' . var_export($inner, true) . ', get_defined_vars()))';
+            }
+            return '(' . $this->compileExpression($inner) . ' === null)';
+        }
+
+        if (preg_match('/^(.*?)\s+is\s+defined$/is', $expr, $m)) {
+            $inner = trim($m[1]);
+            if (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $inner)) {
+                self::assertSafeVariableName($inner);
+                return '(array_key_exists(' . var_export($inner, true) . ', get_defined_vars()))';
+            }
+            return '(' . $this->compileExpression($inner) . ' !== null)';
         }
 
         throw Template::syntaxError('Недопустимое выражение: ' . $expr);
@@ -524,8 +392,13 @@ final class Compiler
         return $this->compileFilterChain($baseExpr, $parts);
     }
 
-    private function resolveExtends(array $ast, string $currentFile, array &$dependencies, int $depth): array
-    {
+    private function resolveExtends(
+        array $ast,
+        string $currentFile,
+        array &$dependencies,
+        int $depth,
+        array $chain = []
+    ): array {
         if ($depth >= self::MAX_INCLUDE_DEPTH) {
             throw Template::syntaxError('Превышена максимальная глубина наследования.');
         }
@@ -552,6 +425,12 @@ final class Compiler
             throw Template::notFound($parentFile);
         }
 
+        // --- детект цикла ---
+        if (in_array($parentFile, $chain, true) || $parentFile === $currentFile) {
+            $cyclePath = implode(' -> ', [...$chain, $currentFile, $parentFile]);
+            throw Template::syntaxError('Циклическое наследование шаблонов: ' . $cyclePath);
+        }
+
         $parentMtime = filemtime($parentFile);
         if ($parentMtime === false) {
             throw Template::ioError('Не удалось получить mtime шаблона: ' . $parentFile);
@@ -565,7 +444,13 @@ final class Compiler
 
         $parentTokens = $this->lexer->tokenizeTemplate($parentContent);
         $parentAst    = $this->lexer->parseTemplate($parentTokens);
-        $parentAst    = $this->resolveExtends($parentAst, $parentFile, $dependencies, $depth + 1);
+        $parentAst    = $this->resolveExtends(
+            $parentAst,
+            $parentFile,
+            $dependencies,
+            $depth + 1,
+            [...$chain, $currentFile]
+        );
 
         $this->replaceBlocks($parentAst, $childBlocks);
 
@@ -589,6 +474,7 @@ final class Compiler
 
     /**
      * @throws RandomException
+     * @throws JsonException
      */
     private function compileAstToPhp(array $ast, array &$dependencies, int $depth): string
     {
@@ -601,6 +487,7 @@ final class Compiler
 
     /**
      * @throws RandomException
+     * @throws JsonException
      */
     private function compileNodeToPhp(array $node, array &$dependencies, int $depth): string
     {
@@ -618,15 +505,18 @@ final class Compiler
 
     /**
      * @throws RandomException
+     * @throws JsonException
      */
     private function compileFor(array $node, array &$dependencies, int $depth): string
     {
         $id = ++$this->loopCounter;
-        $collectionVar = '$__collection_' . $id;
-        $indexVar      = '$__loopIndex_' . $id;
-        $lengthVar     = '$__loopLength_' . $id;
-        $backupVar     = '$__loopBackup_' . $id;
-        $wasSetVar     = '$__loopWasSet_' . $id;
+        $p  = $this->currentFilePrefix . '_' . $id;   // уникальный суффикс
+
+        $collectionVar = '$__collection_' . $p;
+        $indexVar      = '$__loopIndex_'  . $p;
+        $lengthVar     = '$__loopLength_' . $p;
+        $backupVar     = '$__loopBackup_' . $p;
+        $wasSetVar     = '$__loopWasSet_' . $p;
 
         $phpCollection = '\\CodeX\\View\\Runtime::toArray('
             . $this->compileExpression(trim($node['collection'])) . ')';
@@ -647,7 +537,7 @@ final class Compiler
             . $collectionVar . ' = ' . $phpCollection . '; '
             . $indexVar . ' = 0; '
             . $lengthVar . ' = count(' . $collectionVar . '); '
-            . $wasSetVar . ' = isset($loop); '
+            . $wasSetVar . ' = array_key_exists(\'loop\', get_defined_vars()); '
             . $backupVar . ' = $loop ?? null; '
             . $foreachStmt . ': '
             . '$loop = (object)['
@@ -666,6 +556,7 @@ final class Compiler
 
     /**
      * @throws RandomException
+     * @throws JsonException
      */
     private function compileIf(array $node, array &$dependencies, int $depth): string
     {
@@ -687,6 +578,7 @@ final class Compiler
     }
 
     /**
+     * @throws JsonException
      * @throws RandomException
      */
     private function compileInclude(array $node, array &$dependencies, int $depth): string
@@ -702,30 +594,25 @@ final class Compiler
             return '<!-- Шаблон ' . htmlspecialchars($node['template'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . ' не найден -->';
         }
 
+        $incCacheFile = $this->files->cacheFile($incTemplateFile);
+        $incMetaFile  = $this->files->metaFile($incCacheFile);
+
+        // Корректная проверка: учитываются зависимости дочернего шаблона (его meta.json).
+        if (!$this->files->isFresh($incCacheFile, $incMetaFile)) {
+            $this->compile($incTemplateFile, $incCacheFile, $depth + 1);
+        }
+
         $srcMtime = filemtime($incTemplateFile);
         if ($srcMtime === false) {
             throw Template::ioError('Не удалось получить mtime шаблона: ' . $incTemplateFile);
         }
         $dependencies[$incTemplateFile] = $srcMtime;
 
-        $incCacheFile = $this->files->cacheFile($incTemplateFile);
-        $cacheMtime   = is_file($incCacheFile) ? filemtime($incCacheFile) : false;
-
-        if (
-            $cacheMtime === false
-            || $srcMtime > $cacheMtime
-        ) {
-            $this->compile($incTemplateFile, $incCacheFile, $depth + 1);
-        }
-
-        $metaFile = $this->files->metaFile($incCacheFile);
-
-        foreach ($this->loadDependencies($metaFile) as $depFile => $depMtime) {
+        foreach ($this->loadDependencies($incMetaFile) as $depFile => $depMtime) {
             $dependencies[$depFile] = $depMtime;
         }
 
         $withVars = $node['with'] ?? [];
-
         if ($withVars === []) {
             return '<?php include ' . var_export($incCacheFile, true) . '; ?>';
         }
@@ -739,35 +626,39 @@ final class Compiler
      */
     private function compileIncludeWith(string $cacheFile, array $withVars): string
     {
-        $code = '<?php' . PHP_EOL . '    $_CODEX_include_old = [];' . PHP_EOL;
+        $id      = ++$this->includeCounter;
+        $suffix  = $this->currentFilePrefix . '_' . $id;
+        $oldVar  = '$_CODEX_inc_old_' . $suffix;
+
+        $code = '<?php' . PHP_EOL . '    ' . $oldVar . ' = [];' . PHP_EOL;
 
         foreach ($withVars as $key => $expr) {
             $compiledExpr = $this->compileExpression(trim($expr));
+            $hadVar = '$_CODEX_inc_had_' . $suffix . '_' . $key;
 
-            $code .= '    $_CODEX_include_old[' . var_export($key, true) . '] = isset($' . $key . ') ? $' . $key . ' : null;' . PHP_EOL;
-            $code .= '    $_CODEX_include_had_' . $key . ' = array_key_exists(' . var_export($key, true) . ', get_defined_vars());' . PHP_EOL;
+            $code .= '    ' . $hadVar . ' = array_key_exists(' . var_export($key, true) . ', get_defined_vars());' . PHP_EOL;
+            $code .= '    ' . $oldVar . '[' . var_export($key, true) . '] = $' . $key . ' ?? null;' . PHP_EOL;
             $code .= '    $' . $key . ' = ' . $compiledExpr . ';' . PHP_EOL;
         }
 
         $code .= '    include ' . var_export($cacheFile, true) . ';' . PHP_EOL;
 
-        $cleanup = [];
         foreach (array_keys($withVars) as $key) {
-            $code .= '    if ($_CODEX_include_had_' . $key . ') { $' . $key . ' = $_CODEX_include_old[' . var_export($key, true) . ']; } else { unset($' . $key . '); }' . PHP_EOL;
-            $cleanup[] = 'unset($_CODEX_include_had_' . $key . ');';
+            $hadVar = '$_CODEX_inc_had_' . $suffix . '_' . $key;
+            $code  .= '    if (' . $hadVar . ') { $' . $key . ' = ' . $oldVar
+                . '[' . var_export($key, true) . ']; } else { unset($' . $key . '); }' . PHP_EOL;
+            $code  .= '    unset(' . $hadVar . ');' . PHP_EOL;
         }
-
-        if ($cleanup !== []) {
-            $code .= '    ' . implode(' ', $cleanup) . PHP_EOL;
-        }
-        $code .= '    unset($_CODEX_include_old);' . PHP_EOL;
+        $code .= '    unset(' . $oldVar . ');' . PHP_EOL;
 
         return $code . '?>';
     }
+
     /**
      * Читает зависимости скомпилированного шаблона из JSON.
      *
      * @return array<string, int|false>
+     * @throws JsonException
      */
     private function loadDependencies(string $metaFile): array
     {
@@ -781,8 +672,205 @@ final class Compiler
             return [];
         }
 
-        $dependencies = json_decode($content, true);
+        $dependencies = json_decode($content, true, 512, JSON_THROW_ON_ERROR);
 
         return is_array($dependencies) ? $dependencies : [];
+    }
+    private static function assertSafeVariableName(string $name): void
+    {
+        if (in_array($name, Lexer::FORBIDDEN_VARIABLES, true) || str_starts_with($name, '_CODEX_')) {
+            throw Template::invalidVariable($name);
+        }
+    }
+    private function compileArrayLiteral(string $inner): string
+    {
+        $inner = trim($inner);
+        if ($inner === '') {
+            return '[]';
+        }
+
+        $compiled = [];
+        foreach ($this->lexer->splitByComma($inner) as $pair) {
+            $pair = trim($pair);
+            if ($pair === '') {
+                continue;
+            }
+
+            // Сначала ищем `=>`, затем `:` (backwards-compat)
+            $sepPos = $this->lexer->findTopLevelPosition($pair, '=>');
+            $sepLen = 2;
+            if ($sepPos === false) {
+                $sepPos = $this->lexer->findColonPosition($pair);
+                $sepLen = 1;
+            }
+
+            if ($sepPos === false) {
+                $compiled[] = $this->compileExpression($pair);
+                continue;
+            }
+
+            $key = trim(substr($pair, 0, $sepPos));
+            $val = trim(substr($pair, $sepPos + $sepLen));
+            $compiled[] = $this->compileArrayKey($key) . ' => ' . $this->compileExpression($val);
+        }
+
+        return '[' . implode(', ', $compiled) . ']';
+    }
+    private function compileObjectLiteral(string $inner): string
+    {
+        $inner = trim($inner);
+        if ($inner === '') {
+            return '[]';
+        }
+
+        $compiled = [];
+        foreach ($this->lexer->splitByComma($inner) as $pair) {
+            $pair = trim($pair);
+            if ($pair === '') {
+                continue;
+            }
+
+            $sepPos = $this->lexer->findTopLevelPosition($pair, ':');
+            if ($sepPos === false) {
+                throw Template::syntaxError('Некорректный синтаксис объекта.');
+            }
+
+            $key = trim(substr($pair, 0, $sepPos));
+            $val = trim(substr($pair, $sepPos + 1));
+            $compiled[] = $this->compileArrayKey($key) . ' => ' . $this->compileExpression($val);
+        }
+
+        return '[' . implode(', ', $compiled) . ']';
+    }
+
+    private function compileArrayKey(string $key): string
+    {
+        if ($this->lexer->isStringLiteral($key)) {
+            return var_export($this->unquoteString($key), true);
+        }
+        if (preg_match('/^[a-zA-Z_\x7f-\xff][a-zA-Z0-9_\x7f-\xff]*$/', $key)) {
+            return var_export($key, true);
+        }
+        if (preg_match('/^-?\d+(?:\.\d+)?$/', $key)) {
+            return $key;
+        }
+        throw Template::syntaxError('Недопустимый ключ массива/объекта.');
+    }
+    private function unquoteString(string $expr): string
+    {
+        $quote = $expr[0];
+        $raw   = substr($expr, 1, -1);
+        $out   = '';
+        $len   = strlen($raw);
+        $i = 0;
+
+        while ($i < $len) {
+            $ch = $raw[$i];
+            if ($ch !== '\\' || $i + 1 >= $len) {
+                $out .= $ch;
+                $i++;
+                continue;
+            }
+
+            $next = $raw[$i + 1];
+            $i += 2;
+
+            if ($quote === "'") {
+                // В одинарных кавычках только \\ и \'
+                $out .= ($next === '\\' || $next === "'") ? $next : '\\' . $next;
+                continue;
+            }
+
+            $out .= match ($next) {
+                '\\' => '\\',
+                '"'  => '"',
+                'n'  => "\n",
+                'r'  => "\r",
+                't'  => "\t",
+                '0'  => "\0",
+                '$'  => '$',
+                default => '\\' . $next,
+            };
+        }
+
+        return $out;
+    }
+    /**
+     * Ищет самый правый оператор из $ops на нулевом уровне вложенности
+     * (вне скобок и строк) с пробельными разделителями по бокам.
+     *
+     * @param string[] $ops
+     * @return array{0: string, 1: string, 2: string}|null
+     */
+    private function findLogicalOperator(string $expr, array $ops): ?array
+    {
+        $len        = strlen($expr);
+        $inString   = false;
+        $stringChar = '';
+        $depth      = 0;
+
+        $isSep = static fn(int $p): bool =>
+            $p < 0
+            || $p >= $len
+            || $expr[$p] === ' '
+            || $expr[$p] === "\t"
+            || $expr[$p] === "\n"
+            || $expr[$p] === "\r";
+
+        for ($i = $len - 1; $i >= 0; $i--) {
+            $ch = $expr[$i];
+
+            if ($inString) {
+                if ($ch === $stringChar && $this->lexer->countPrecedingBackslashes($expr, $i) % 2 === 0) {
+                    $inString = false;
+                }
+                continue;
+            }
+
+            if ($ch === chr(39) || $ch === chr(34)) {
+                $inString = true;
+                $stringChar = $ch;
+                continue;
+            }
+
+            if ($ch === ')' || $ch === ']' || $ch === '}') {
+                $depth++;
+                continue;
+            }
+
+            if ($ch === '(' || $ch === '[' || $ch === '{') {
+                $depth--;
+                continue;
+            }
+
+            if ($depth !== 0) {
+                continue;
+            }
+
+            foreach ($ops as $op) {
+                $opLen = strlen($op);
+                if ($i < $opLen - 1) {
+                    continue;
+                }
+
+                $start = $i - $opLen + 1;
+                if (strncasecmp(substr($expr, $start, $opLen), $op, $opLen) !== 0) {
+                    continue;
+                }
+
+                $before = $start - 1;
+                $after  = $i + 1;
+
+                if ($isSep($before) && $isSep($after)) {
+                    return [
+                        substr($expr, 0, $start),
+                        $op,
+                        substr($expr, $after),
+                    ];
+                }
+            }
+        }
+
+        return null;
     }
 }

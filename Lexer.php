@@ -8,6 +8,11 @@ use CodeX\Exception\Template;
 
 final class Lexer
 {
+    public const array FORBIDDEN_VARIABLES = [
+        'this', 'GLOBALS',
+        '_SERVER', '_GET', '_POST', '_COOKIE', '_ENV', '_REQUEST',
+        '_SESSION', '_FILES',
+    ];
     // ---------------------------------------------------------------------
     // Утилиты обхода строк
     // ---------------------------------------------------------------------
@@ -276,9 +281,9 @@ final class Lexer
                     return false;
                 }
 
-                if ($ch === '(' || $ch === '[') {
+                if ($ch === '(' || $ch === '[' || $ch === '{') {
                     $depth++;
-                } elseif ($ch === ')' || $ch === ']') {
+                } elseif ($ch === ')' || $ch === ']' || $ch === '}') {
                     $depth--;
                 }
 
@@ -359,9 +364,9 @@ final class Lexer
                     return false;
                 }
 
-                if ($ch === '(' || $ch === '[') {
+                if ($ch === '(' || $ch === '[' || $ch === '{') {
                     $depth++;
-                } elseif ($ch === ')' || $ch === ']') {
+                } elseif ($ch === ')' || $ch === ']' || $ch === '}') {
                     $depth--;
                 }
 
@@ -786,7 +791,7 @@ final class Lexer
                 $i++;
                 $this->assertUsableVariableName($m[1]);
                 $nodes[] = ['type' => 'set', 'var' => $m[1], 'expr' => $m[2]];
-            } elseif (preg_match('/^block\s+(\w+)$/s', $content, $m)) {
+            } elseif (preg_match('/^block\s+(\w+)$/', $content, $m)) {
                 $i++;
                 $body = [];
                 $this->parseBlock($tokens, $i, $body, 'endblock');
@@ -794,7 +799,7 @@ final class Lexer
             } elseif (preg_match('/^extends\s+[\'"](.+?)[\'"]$/s', $content, $m)) {
                 $i++;
                 $nodes[] = ['type' => 'extends', 'template' => $m[1]];
-            } elseif (preg_match('/^include\s+[\'"](.+?)[\'"](?:\s+with\s+(\{.*\}))?$/s', $content, $m)) {
+            } elseif (preg_match('/^include\s+[\'"](.+?)[\'"](?:\s+with\s+(\{.*}))?$/s', $content, $m)) {
                 $i++;
                 $with = isset($m[2]) ? $this->parseWithBlockRaw($m[2]) : [];
                 $nodes[] = ['type' => 'include', 'template' => $m[1], 'with' => $with];
@@ -905,8 +910,53 @@ final class Lexer
             throw Template::invalidVariable($name);
         }
 
-        if ($name === 'this' || str_starts_with($name, '_CODEX_')) {
+        if (in_array($name, self::FORBIDDEN_VARIABLES, true)) {
             throw Template::invalidVariable($name);
         }
+
+        if (str_starts_with($name, '_CODEX_')) {
+            throw Template::invalidVariable($name);
+        }
+    }
+    public function findTopLevelPosition(string $str, string $needle): int|false
+    {
+        $depth = 0;
+        $length = strlen($str);
+        $needleLen = strlen($needle);
+        $inString = false;
+        $stringChar = '';
+        $lastPos = false;
+
+        for ($i = 0; $i <= $length - $needleLen; $i++) {
+            $ch = $str[$i];
+
+            if ($inString) {
+                if ($ch === $stringChar && $this->countPrecedingBackslashes($str, $i) % 2 === 0) {
+                    $inString = false;
+                }
+                continue;
+            }
+
+            if ($ch === "'" || $ch === '"') {
+                $inString = true;
+                $stringChar = $ch;
+                continue;
+            }
+
+            if ($ch === '(' || $ch === '[' || $ch === '{') {
+                $depth++;
+                continue;
+            }
+            if ($ch === ')' || $ch === ']' || $ch === '}') {
+                $depth--;
+                continue;
+            }
+
+            if ($depth === 0 && substr($str, $i, $needleLen) === $needle) {
+                return $i;
+            }
+        }
+
+        return $lastPos;
     }
 }

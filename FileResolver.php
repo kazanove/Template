@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CodeX\View;
 
 use CodeX\Exception\Template;
+use JsonException;
 use Random\RandomException;
 
 final class FileResolver
@@ -74,19 +75,26 @@ final class FileResolver
             return false;
         }
 
-        $dependencies = json_decode($content, true);
+        try {
+            $dependencies = json_decode($content, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return false;
+        }
         if (!is_array($dependencies)) {
             return false;
         }
 
         return array_all(
             $dependencies,
-            static function (mixed $mtime, mixed $file) use ($cacheMtime): bool {
+            static function (mixed $storedMtime, mixed $file) use ($cacheMtime): bool {
                 if (!is_string($file) || !is_file($file)) {
                     return false;
                 }
                 $currentMtime = filemtime($file);
-                return $currentMtime !== false && $currentMtime <= $cacheMtime;
+                if ($currentMtime === false) {
+                    return false;
+                }
+                return $currentMtime === (int)$storedMtime && $currentMtime <= $cacheMtime;
             }
         );
     }
@@ -113,10 +121,15 @@ final class FileResolver
         }
 
         if (!rename($tmpFile, $path)) {
+            if (is_file($path)) {
+                @unlink($path);
+                if (rename($tmpFile, $path)) {
+                    return;
+                }
+            }
             if (is_file($tmpFile)) {
                 @unlink($tmpFile);
             }
-
             throw Template::ioError('Не удалось переименовать временный файл.');
         }
     }
@@ -182,7 +195,7 @@ final class FileResolver
         if (count(self::$realpathCache) >= self::REALPATH_CACHE_LIMIT) {
             self::$realpathCache = array_slice(
                 self::$realpathCache,
-                (int)(self::REALPATH_CACHE_LIMIT / 2),
+                (self::REALPATH_CACHE_LIMIT / 2),
                 null,
                 true
             );

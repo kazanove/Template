@@ -12,6 +12,7 @@ use DateTimeImmutable;
 use DateTimeInterface;
 use DateTimeZone;
 use JsonException;
+use ReflectionMethod;
 use ReflectionProperty;
 use stdClass;
 use Stringable;
@@ -99,6 +100,10 @@ final class Runtime
 
     private static function resolveObjectValue(object $object, string $key): mixed
     {
+        if ($object instanceof stdClass) {
+            return property_exists($object, $key) ? $object->$key : null;
+        }
+
         $cacheKey = $object::class . '::' . $key;
         $resolution = self::$resolveCache[$cacheKey] ?? null;
 
@@ -146,9 +151,16 @@ final class Runtime
         ];
 
         foreach ($candidates as [$strategy, $method]) {
-            if (method_exists($object, $method)) {
-                return [$strategy, $method];
+            if (!method_exists($object, $method)) {
+                continue;
             }
+
+            $ref = new ReflectionMethod($object, $method);
+            if (!$ref->isPublic() || $ref->isStatic() || $ref->getNumberOfRequiredParameters() > 0) {
+                continue;
+            }
+
+            return [$strategy, $method];
         }
 
         if (method_exists($object, '__get')) {
@@ -176,7 +188,7 @@ final class Runtime
             // Удаляем половину кэша (простая стратегия — первые записи)
             self::$resolveCache = array_slice(
                 self::$resolveCache,
-                (int)(self::RESOLVE_CACHE_LIMIT / 2),
+                (self::RESOLVE_CACHE_LIMIT / 2),
                 null,
                 true
             );
@@ -190,7 +202,7 @@ final class Runtime
 
     public static function isEmpty(mixed $value): bool
     {
-        if ($value === null || $value === false || $value === '' || $value === 0 || $value === '0') {
+        if ($value === null || $value === false || $value === '' || $value === 0 || $value === 0.0 || $value === '0') {
             return true;
         }
 
@@ -463,7 +475,7 @@ final class Runtime
 
         $this->filters['date'] = function (mixed $value, string $format = 'Y-m-d'): string {
             if ($value instanceof DateTimeInterface) {
-                return \DateTimeImmutable::createFromInterface($value)
+                return DateTimeImmutable::createFromInterface($value)
                     ->setTimezone($this->timezone)
                     ->format($format);
             }
@@ -591,15 +603,13 @@ final class Runtime
             return get_object_vars($value);
         }
 
-        if (is_object($value) && method_exists($value, 'toArray')) {
+        if (is_object($value) && is_callable([$value, 'toArray'])) {
             $result = $value->toArray();
-
             return is_array($result) ? $result : [];
         }
 
-        if (is_object($value) && method_exists($value, 'all')) {
+        if (is_object($value) && is_callable([$value, 'all'])) {
             $result = $value->all();
-
             return is_array($result) ? $result : [];
         }
 
